@@ -56,6 +56,7 @@ RESPONSE格式:
 - 基本操作 -
 "API.basic.+(path:str, text:str)": 在path檔案的最後面插入text的文字 (不會自動換行，要換行請在text開頭寫 \n); json回傳結構: {}
 "API.basic.=(path:str, old:str, new:str)": 在path檔案中 → 把唯一符合old的文字替換成new (需先用 API.basic.! 讀取，讀取後檔案未被改過; old 只能是一般文字，不支援正則表達式，必須與檔案內容完全一致，包含空白與換行; new 為純文字); 若old在檔案中找不到或出現多處，都不會修改，並回傳錯誤（多處時會列出每處匹配及其周圍程式碼）; 回傳: {status:[OK或ERROR], message:[已替換1處（第幾行），若有警告會附在後面], preview:[修改處前後幾行，含行號]}
+"API.basic.=*(path:str, old:list, new:list)": 在path檔案中 → 依序把 old[i] 替換成 new[i]（old 與 new 組數必須相同；後面的組別以前面替換後的內容為準）; 每組 old 都必須唯一匹配，任一組找不到或出現多處，整個操作都不會寫入，並回傳錯誤（同一檔案有多處獨立修改時優先使用，只需讀取一次）; 需先用 API.basic.! 讀取; 成功時回傳修改區域預覽
 "API.basic.++(dir:str, name:str)": 在dir資料夾下 → 建立檔名為name的檔案
 "API.basic.--(path:str)": 刪除path檔案
 "API.basic.==(path:str, new:str)": 將path檔案 → 重新命名為new

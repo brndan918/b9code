@@ -16,6 +16,7 @@ main.py 會透過 import api 自動載入 API_REGISTRY，不需要改其他地�
 from __future__ import annotations
 
 import asyncio
+import base64
 import bisect
 import codecs
 import ctypes
@@ -178,6 +179,20 @@ def capture_process(cmd, timeout: float | None = None, **popen_kwargs) -> tuple[
 
 
 # ══════════════════════ PowerShell ══════════════════════
+def ps_wrap_command(cmd: str) -> str:
+    """把使用者命令包成「只含 ASCII」的單行 PowerShell 敘述，避免中文在 stdin 管線中被錯誤解碼。
+
+    做法：命令先以 UTF-8 轉為 Base64（純 ASCII），PowerShell 端再用 UTF-8 還原後執行。
+    因此不論 PowerShell 讀取 stdin 時採用哪一種編碼（例如台灣的系統代碼頁 cp950），
+    中文都不會損壞。還原後以 dot-source 執行，變數仍留在同一個工作階段中，跨回合可見。
+    """
+    payload = base64.b64encode(cmd.encode("utf-8")).decode("ascii")
+    return (
+        ". ([scriptblock]::Create([System.Text.Encoding]::UTF8.GetString("
+        f"[System.Convert]::FromBase64String('{payload}'))))"
+    )
+
+
 class PsSession:
     """常駐的 PowerShell 程序（無視窗）。命令由 stdin 送入，輸出即時從 stdout 讀取。"""
 
@@ -248,7 +263,7 @@ class PsSession:
         if not self.alive():
             raise ApiError("PowerShell 環境已結束，請重新建立")
         marker = f"__AGENT_END_{uuid.uuid4().hex}__"
-        self._write(cmd)
+        self._write(ps_wrap_command(cmd))
         self._write(f'Write-Output "{marker}"')
         lines: list[str] = []
         deadline = time.monotonic() + PS_TIMEOUT
@@ -672,6 +687,7 @@ API_OVERLOADS: dict[str, list[ApiSpec]] = {}   # 名稱 → 所有寫法（依�
 TITLES: dict[str, str] = {
     "basic.+": "在 {path} 最後面加入文字",
     "basic.=": "替換 {path} 中的 {changed} 行代碼",
+    "basic.=*": "一次替換 {path} 中的多處文字",
     "basic.++": "建立檔案 {name}（位於 {dir}）",
     "basic.--": "刪除檔案 {path}",
     "basic.==": "將檔案 {path} 重新命名為 {new}",
@@ -1254,6 +1270,54 @@ def basic_replace(ctx, path, old, new):
     first, last, preview = _preview(doc.text, st, len(new_n))
     msg = f"已替換 1 處（第 {first}~{last} 行）"
     warn = _syntax_warning(p, doc.text)
+    if warn:
+        msg += f"；警告：{warn}"
+    return {"status": "OK", "message": msg, "preview": preview}
+
+
+@api("basic.=*", {"path": "path", "old": "list:text", "new": "list:text"})
+def basic_multi_replace(ctx, path, old, new):
+    """一次替換同一檔案的多處文字：old[i] 換成 new[i]，依序套用（後面的組別以前面的結果為準）。
+    每組 old 都必須在當時的內容中唯一匹配；任一組找不到或出現多處，整個操作都不寫入（檔案維持原狀）。
+    所有組別都成功後才一次寫回（原子寫入）。需先讀取且讀取後未被改過。
+    成功時回傳修改區域的預覽與語法檢查結果。"""
+    p = _target(ctx, path, "file")
+    _check_fresh(ctx, p)
+    if not old:
+        raise ApiError("至少需要一組 old / new")
+    if len(old) != len(new):
+        raise ApiError(f"old 與 new 組數不一致（old {len(old)} 組，new {len(new)} 組）；未修改任何內容")
+    doc = _load(p)
+    text = doc.text
+    spans: list[list[int]] = []          # 已套用的修改：[起點, 新文字長度]，後續修改會更新起點
+    for i, (o, n) in enumerate(zip(old, new), start=1):
+        o_n, n_n = _norm(o), _norm(n)
+        if o_n == "":
+            raise ApiError(f"第 {i} 組 old 不可為空；未修改任何內容")
+        starts = _find_all(text, o_n)
+        if not starts and _is_numbered(o_n):        # 同 basic.=：去除複製進來的 "N | " 行號前綴
+            o_n = _strip_numbers(o_n)
+            starts = _find_all(text, o_n) if o_n else []
+        if not starts:
+            raise ApiError(f"第 {i} 組找不到：{o!r}；未修改任何內容（請先用 API.basic.! 讀取，"
+                           "確認 old 與目前內容完全一致，包含空白與換行）")
+        if len(starts) > 1:
+            raise ApiError(f"第 {i} 組 " + _ambiguous_message(text, o_n, starts))
+        st = starts[0]
+        text = text[:st] + n_n + text[st + len(o_n):]
+        delta = len(n_n) - len(o_n)
+        for span in spans:
+            if span[0] > st:
+                span[0] += delta
+        spans.append([st, len(n_n)])
+    # 全部成功才寫回；_commit 本身也是先寫暫存檔再取代，中途失敗不會損毀原檔
+    doc.text = text
+    _commit(ctx, p, doc)
+    lo = min(s for s, _ in spans)
+    hi = max(s + ln for s, ln in spans)
+    first, last, preview = _preview(text, lo, hi - lo)
+    msg = f"已完成 {len(old)} 處替換（第 {first}~{last} 行）"
+    warn = _syntax_warning(p, text)
     if warn:
         msg += f"；警告：{warn}"
     return {"status": "OK", "message": msg, "preview": preview}
