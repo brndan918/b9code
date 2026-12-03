@@ -28,7 +28,7 @@ def setup(script, approve_answers=()):
     cid = "abcdef012345"
     conv = {"id": cid, "title": "新對話", "created": "", "updated": "", "history": [], "turns": []}
     main.CACHE[cid] = conv
-    main.RUNTIME[cid] = {"task": None, "approval": None, "ctx": Ctx(root=root)}
+    main.RUNTIME[cid] = {"task": None, "approval": None, "ctx": Ctx(root=root), "stream": main.new_stream_state()}
     seen = []
     def fake(message):
         seen.append(message)
@@ -40,7 +40,7 @@ def setup(script, approve_answers=()):
 async def drive(cid, text, answers):
     """執行一輪對話，並自動回答危險操作的確認（answers 依序為 True/False）。"""
     rt = main.RUNTIME[cid]
-    task = asyncio.create_task(main.run_turn(cid, text))
+    task = asyncio.create_task(main.run_turn(cid, text, False))
     idx = 0
     while not task.done():
         fut = rt.get("approval")

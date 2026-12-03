@@ -37,6 +37,7 @@ from api import (
     DANGEROUS_APIS,
     Ctx,
     dump,
+    find_unreturned_reads,
     folder_meta,
     normalize_ai_output,
     parse_ai_output,
@@ -80,6 +81,14 @@ PROMPT_TEMPLATE = PROMPT_FILE.read_text(encoding="utf-8").replace("\r\n", "\n").
 FORMAT_FIX_MSG = (
     "你的輸出格式不正確。請完全依照格式重新輸出：開頭為「請求已被接受」，"
     "程式碼區塊以 // RESPONSE 或 // API 開頭，結尾為「任務已完成」「等待回傳結果」或「等待用戶請求」。"
+)
+MAX_UNRETURNED_WARNS = 2                # 單次任務內，讀取結果未接住時最多提醒幾次
+UNRETURNED_HEADER = (
+    "警告：以下讀取類 API 沒有用 DEFINE 接住回傳值，所以它們的結果沒有回傳給你，你無法使用這些資料:\n"
+)
+UNRETURNED_TAIL = (
+    "你確定你沒有要return嗎？如果你需要這些結果，請用 DEFINE 接住並 RETURN"
+    "（讀取類 API 可以安全地重新執行，不會造成副作用）。如果確定不需要，請照常回覆，不必理會此警告。"
 )
 NO_RETURN_MSG = (
     "你以「等待回傳結果」結尾，但沒有任何 RETURN 結果。請用 DEFINE 接住需要的 API 回傳值，"
@@ -543,6 +552,12 @@ def build_first_message(text: str) -> str:
     return f"{render_prompt()}\n\n這次用戶的要求:\n\"\"\"\n{text}\n\"\"\""
 
 
+def build_unreturned_warning(stmts: list[str]) -> str:
+    """讀取類 API 沒有接住回傳值時，提醒 AI 確認是否真的不需要結果。"""
+    lines = [f"- {st[:200]}" for st in stmts]
+    return UNRETURNED_HEADER + "\n".join(lines) + "\n" + UNRETURNED_TAIL
+
+
 def build_feedback(returns: list, errors: list, skipped: list[str] | None = None) -> str:
     parts = []
     if returns:
@@ -596,6 +611,7 @@ async def run_turn(cid: str, text: str, thinking: bool, search: bool = False) ->
 
     end_label = ""
     format_fails = 0
+    unreturned_warns = 0                       # 本回合已提醒過幾次未接住的讀取結果
     outgoing = text                            # 本回合要送給 AI 的內容
     try:
         if not conv.get("ds_chat_id"):         # 新對話：建立 DeepSeek 會話，並附上規則
@@ -656,6 +672,13 @@ async def run_turn(cid: str, text: str, thinking: bool, search: bool = False) ->
                     err_skipped += res.skipped
 
             end_label = parsed.end
+            # 讀取類 API 的結果沒有接住：自動提醒 AI（交給用戶決定時不自動回應，故不提醒）
+            unreturned = [st for kind, body in parsed.items if kind == "api"
+                          for st in find_unreturned_reads(body)]
+            warn = ""
+            if unreturned and end_label != "等待用戶請求" and unreturned_warns < MAX_UNRETURNED_WARNS:
+                unreturned_warns += 1
+                warn = build_unreturned_warning(unreturned)
             if denied:                             # 用戶拒絕：一定回報 AI
                 feedback = build_denial(denied, skipped)
                 if returns or errors:
@@ -668,8 +691,12 @@ async def run_turn(cid: str, text: str, thinking: bool, search: bool = False) ->
                 feedback = build_feedback(returns, errors)
             elif end_label == "等待回傳結果":
                 feedback = NO_RETURN_MSG
+            elif warn:                             # 任務已完成，但有讀取結果沒接住：仍需回報 AI 警告
+                feedback = ""
             else:
                 break                              # 任務已完成，且沒有需要回傳的內容
+            if warn:
+                feedback = warn + ("\n\n" + feedback if feedback else "")
             log.debug("回送 AI 的訊息:\n%s", feedback)
             outgoing = feedback
         else:

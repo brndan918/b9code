@@ -1119,6 +1119,26 @@ def split_statements(body: str) -> list[str]:
     return out
 
 
+# 讀取類 API：目的就是取得資訊，結果必須用 DEFINE 接住並 RETURN，否則 AI 看不到結果
+READ_APIS = frozenset({
+    "basic.!", "basic.!!", "basic.!!!",
+    "basic.?", "basic.??", "basic.???",
+    "basic.#?", "basic.#!",
+    "extra.xl.!", "extra.xl.?", "extra.xl.??",
+    "extra.other.attr.!", "extra.other.attr.!!", "extra.other.attr.!!!",
+})
+
+
+def find_unreturned_reads(body: str) -> list[str]:
+    """回傳沒有用 DEFINE 接住回傳值的讀取類 API 語句（它們的結果會被丟掉）。"""
+    out: list[str] = []
+    for stmt in split_statements(body):
+        m = CALL_RE.match(stmt)
+        if m and m.group(1) is None and m.group(3) in READ_APIS:
+            out.append(stmt)
+    return out
+
+
 # ══════════════════════ 執行器 ══════════════════════
 @dataclass
 class BlockResult:
@@ -2088,10 +2108,32 @@ def zip_create(ctx, path, password):
                     zf.write(f, f.relative_to(src.parent).as_posix())
 
 
-@api("extra.zip-", {"path": "path", "password": "raw"})
-def zip_extract(ctx, path, password):
+def _unique_child_dir(parent: Path, base: str) -> Path:
+    """在 parent 下找一個不存在的資料夾名稱；同一秒內重複時加上 (2)、(3)…。"""
+    p, n = parent / base, 2
+    while p.exists():
+        p = parent / f"{base} ({n})"
+        n += 1
+    return p
+
+
+@api("extra.zip-", {"path": "path", "password": "raw", "dir": "path"}, optional=("dir",))
+def zip_extract(ctx, path, password, dir=None):
+    """解壓到 dir（省略則為壓縮檔所在資料夾）。目的資料夾為空就直接解壓進去；
+    不是空的，就在裡面建立 unzip-yyyy-mm-dd hh-mm-ss 資料夾，解壓到該資料夾中。"""
     import pyzipper
+    from datetime import datetime
+
     src = _target(ctx, path, "file")
+    base = _target(ctx, dir, "dir") if dir is not None else src.parent
+    created = False
+    if any(base.iterdir()):                              # 非空：建立時間戳資料夾
+        out = _unique_child_dir(base, datetime.now().strftime("unzip-%Y-%m-%d %H-%M-%S"))
+        out.mkdir()
+        created = True
+    else:
+        out = base
+    out_real = out.resolve()
     try:
         with pyzipper.AESZipFile(src) as zf:
             zf.setpassword(password.encode("utf-8"))
@@ -2102,14 +2144,20 @@ def zip_extract(ctx, path, password):
                         probe.read(1)
                     break
             for name in zf.namelist():
-                target = (src.parent / name).resolve()
-                if not target.is_relative_to(ctx.root):
-                    raise ApiError(f"壓縮檔內含超出根目錄的路徑，已取消: {name}")
+                target = (out / name).resolve()
+                if not target.is_relative_to(out_real) or not target.is_relative_to(ctx.root):
+                    raise ApiError(f"壓縮檔內含超出解壓資料夾的路徑，已取消: {name}")
                 if target.exists():
                     raise ApiError(f"解壓會覆蓋既有檔案，已取消: {name}")
-            zf.extractall(src.parent)
+            zf.extractall(out)
     except RuntimeError as e:                    # pyzipper 密碼錯誤會拋 RuntimeError
+        if created:
+            shutil.rmtree(out, ignore_errors=True)
         raise ApiError("解壓失敗，密碼錯誤或壓縮檔損壞") from e
+    except Exception:
+        if created:
+            shutil.rmtree(out, ignore_errors=True)  # 失敗時不留下空的時間戳資料夾
+        raise
 
 
 # ── extra：其他（下載 / 寄信 / 屬性）──────────────────────────────────

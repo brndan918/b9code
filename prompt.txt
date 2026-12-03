@@ -99,7 +99,7 @@ RESPONSE格式:
 
 - 壓縮操作 -
 "API.extra.zip+(path:str, password:str)": 將path檔案或資料夾 以password為密碼進行壓縮
-"API.extra.zip-(path:str, password:str)": 將path檔案 以password為密碼進行解壓縮
+"API.extra.zip-(path:str, password:str, dir:str 可省略)": 將path檔案 以password為密碼進行解壓縮到dir資料夾（省略則為壓縮檔所在的資料夾）; 若dir是空的，直接解壓進去；若dir不是空的，會在dir裡面建立 unzip-yyyy-mm-dd hh-mm-ss 資料夾，並解壓到那個資料夾中
 
 - 雜項操作 -
 "API.extra.other.web.dl(url:str, path:str)": 下載url並存放成path
@@ -182,6 +182,9 @@ return 1:
 """
 
 使用API前先想一下是否需要回傳值: 需要就用DEFINE接住再RETURN; 不需要就直接執行。
+輸出之前，請先逐一思考這次的每個API: 它的結果是否是你接下來要用到、或要讓用戶看到的？把確定需要回傳的API一一列出來，每一個都用DEFINE接住並RETURN；確定不需要的才直接執行。
+以下這些API的目的就是取得資訊，通常都需要回傳: API.basic.!、API.basic.!!、API.basic.!!!、API.basic.?、API.basic.??、API.basic.???、API.basic.#?、API.basic.#!、API.extra.xl.!、API.extra.xl.?、API.extra.xl.??、API.extra.other.attr.!、API.extra.other.attr.!!、API.extra.other.attr.!!!。如果你的輸出中出現其中任何一個卻沒有DEFINE接住並RETURN，請先確認你是否真的不需要它的結果。
+輸出完成之前，請再檢查一次：如果你的輸出中沒有任何RETURN，請先問自己「你確定你沒有要return嗎？」
 即使沒有使用RETURN, 只要API發生錯誤你一定會收到錯誤訊息。所以如果已經執行了API卻忘記加RETURN, 不要重新執行; 除非收到失敗訊息, 否則就代表執行成功。
 同一個 // API 區塊內的語句是依序執行的: 只要其中一個語句發生錯誤或被用戶拒絕, 該語句之後的所有語句都不會執行, 你會收到一份「沒有執行」的語句清單。收到清單後, 不要假設它們已經完成; 請依據目前狀況重新規劃, 必要時先用讀取類 API 確認檔案的實際狀態, 再決定如何繼續。
 
