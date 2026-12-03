@@ -70,7 +70,7 @@ DEFINE_RE = re.compile(r"^(?:@)?\s*(?i:DEFINE)\s+([A-Za-z_]\w*)\s*=\s*([\s\S]*)$
 RETURN_RE = re.compile(r"^(?i:RETURN)\s+([\s\S]+?)\s*$")
 HEADER = "請求已被接受"
 END_RE = re.compile(r"(任務已完成|等待回傳結果|等待用戶請求)[\s*`_>\"'「」。．.!！]*$")
-FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+FENCE_RE = re.compile(r"^```[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)   # 區塊結束的 ``` 必須獨占一行
 FENCE_LINE_RE = re.compile(r"^\s*```[^`]*\s*$")
 BLOCK_TAG_RE = re.compile(r"^\s*//\s*(API|RESPONSE)\s*$", re.I)
 END_LINE_RE = re.compile(r"^\s*(任務已完成|等待回傳結果|等待用戶請求)[\s*`_>\"'「」。．.!！]*\s*$")
@@ -1032,6 +1032,12 @@ class ParsedOutput:
     end: str                         # 任務已完成 / 等待回傳結果 / 等待用戶請求
 
 
+def response_text(s: str) -> str:
+    """RESPONSE 區塊內的反引號轉義：兩個反引號 `` 還原為一個 `。
+    例如要顯示 ``` 就寫成六個反引號。"""
+    return s.replace("``", "`")
+
+
 def parse_ai_output(raw: str) -> ParsedOutput | None:
     """解析格式化輸出；會先嘗試修復缺少程式碼區塊標記的常見錯誤。"""
     text = normalize_ai_output(raw).replace("\r\n", "\n").strip()
@@ -1042,12 +1048,18 @@ def parse_ai_output(raw: str) -> ParsedOutput | None:
         return None
     body = text[len(HEADER):m.start()]
     items: list[tuple[str, str]] = []
-    for fm in FENCE_RE.finditer(body):
+    matches = list(FENCE_RE.finditer(body))
+    # 每個區塊應有一組開啟與關閉的 ```；多出來的獨立 ``` 代表 RESPONSE 內有未轉義的反引號，
+    # 直接視為格式錯誤讓 AI 重試，避免內容被悄悄截斷。（``` 後面還接著反引號的不算，例如 ``````python）
+    stray = sum(1 for ln in body.split("\n") if re.match(r"^\s*```(?!`)", ln))
+    if stray != 2 * len(matches):
+        return None
+    for fm in matches:
         content = fm.group(1).strip("\n")
         tag, _, rest = content.partition("\n")
         tag = tag.strip().upper()
         if tag == "// RESPONSE":
-            items.append(("response", rest.strip("\n")))
+            items.append(("response", response_text(rest.strip("\n"))))
         elif tag == "// API":
             items.append(("api", rest))
         else:
