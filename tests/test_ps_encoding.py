@@ -25,5 +25,10 @@ for cmd in samples:
     check("單行（不含換行）", "\n" not in w and "\r" not in w)
     check("往返還原一致", decode(w) == cmd, repr(decode(w)))
 
-print(f"\n{ok} passed, {fail} failed")
-sys.exit(1 if fail else 0)
+def test_ps_encoding_all_checks_pass():
+    assert fail == 0, f"{fail} checks failed"
+
+
+if __name__ == "__main__":
+    print(f"\n{ok} passed, {fail} failed")
+    sys.exit(1 if fail else 0)

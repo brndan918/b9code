@@ -1076,7 +1076,22 @@ async function call(url, method = "GET", body) {
 function setPermUI() {
   document.querySelectorAll(".perm").forEach(b => b.classList.toggle("on", b.dataset.perm === PERM));
 }
+/* 切換到較寬鬆的權限時，需要用戶連續確認兩次。 */
+const PERM_WARN = {
+  allow_all: [
+    "⚠️ 全部允許：所有 API 都會直接執行，不再詢問。\n\n包括 AI 自行標註為危險（@）的動作，以及刪除檔案、PowerShell、結束程序、寄信 / 下載等動作，都會直接執行。\n\n確定要開啟「全部允許」嗎？",
+    "再次確認：開啟「全部允許」後，AI 可以不經你同意刪除檔案、執行 PowerShell 指令、結束程序或寄出郵件。\n\n請確認工作資料夾與請求內容可信，然後再按「確定」。",
+  ],
+  ask_danger: [
+    "⚠️ 危險動作詢問：AI 自行標註為危險的動作，以及刪除、PowerShell、程序、寄信 / 下載等動作，仍會先詢問你。\n\n確定要切換到「危險動作詢問」嗎？",
+    "再次確認：切換後，其他一般動作（例如讀取、建立、修改檔案）會直接執行，不再詢問。\n\n確定要切換嗎？",
+  ],
+};
 async function setPerm(mode) {
+  if (mode !== PERM && PERM_WARN[mode]) {
+    const [first, second] = PERM_WARN[mode];
+    if (!confirm(first) || !confirm(second)) { setPermUI(); return; }
+  }
   try {
     const r = await call("/api/permission", "POST", {mode});
     PERM = r.permission;

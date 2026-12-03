@@ -20,7 +20,8 @@ def test_append_goes_to_end(tmp_path):
     assert f.read_text(encoding="utf-8") == "1\n2\n3\n4\n"
 
 
-def test_append_without_trailing_newline_is_literal(tmp_path):
+def test_append_without_trailing_newline_adds_newline(tmp_path):
+    # 檔案末尾沒有換行時，追加會自動補上換行（避免接在最後一行後面）
     f = _mk(tmp_path, "1\n2")
     _append(tmp_path, "#\\a.txt", "3")
-    assert f.read_text(encoding="utf-8") == "1\n23"
+    assert f.read_text(encoding="utf-8") == "1\n2\n3"

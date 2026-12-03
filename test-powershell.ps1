@@ -5,12 +5,15 @@ param(
 
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-if (-not [System.IO.Path]::HasExtension($FileName)) {
-    $FileName += ".txt"
+# Caller passes a full path (api.py decides the location). Bare file names fall back to the current process TEMP.
+if ([System.IO.Path]::IsPathRooted($FileName)) {
+    $filePath = $FileName
+} else {
+    if (-not [System.IO.Path]::HasExtension($FileName)) {
+        $FileName += ".txt"
+    }
+    $filePath = Join-Path -Path $env:TEMP -ChildPath $FileName
 }
-
-$tempPath = [System.Environment]::GetEnvironmentVariable("TEMP", "User")
-$filePath = Join-Path -Path $tempPath -ChildPath $FileName
 
 if (Test-Path -Path $filePath) {
     $targetText = Get-Content -Path $filePath -Raw -Encoding utf8

@@ -49,44 +49,44 @@ RESPONSE格式:
 
 能用一個API解決就不要用多個API（例如要刪除一段文字，直接用一次 API.basic.= 並把 new 設為空字串，不要拆成多次操作）。
 
-寫入檔案內容時，如果可以一次完成，就不要分多次追加（例如要寫入多行文字，直接用一次 API.basic.+ 寫完整段文字（以 \n 換行），不要多次呼叫 API.basic.+ 一行一行追加）。
+寫入檔案內容時，如果可以一次完成，就不要分多次追加（例如要寫入多行文字，直接用一次 API.basic.+ 寫完整段文字（一兩行用 \n 換行；多行用 @[ID]"…"[ID]@ 區塊），不要多次呼叫 API.basic.+ 一行一行追加）。
 
 下方是你能使用的所有API 預設api回傳值都是 '{status:["OK"或"ERROR"], message:["OK"或錯誤訊息]}' (需要用變數+RETURN才能得到回傳值):
 --- 操作系列 ---
 - 基本操作 -
-"API.basic.+(path:str, text:str)": 在path檔案的最後面插入text的文字 (不會自動換行，要換行請在text開頭寫 \n); json回傳結構: {}
+"API.basic.+(path:str, text:str)": 在path檔案的最後面插入text的文字 (若檔案末尾沒有換行會自動補上換行；要空一行請在text開頭寫 \n); json回傳結構: {}
 "API.basic.=(path:str, old:str, new:str)": 在path檔案中 → 把唯一符合old的文字替換成new (需先用 API.basic.! 讀取，讀取後檔案未被改過; old 只能是一般文字，不支援正則表達式，必須與檔案內容完全一致，包含空白與換行; new 為純文字); 若old在檔案中找不到或出現多處，都不會修改，並回傳錯誤（多處時會列出每處匹配及其周圍程式碼）; 回傳: {status:[OK或ERROR], message:[已替換1處（第幾行），若有警告會附在後面], preview:[修改處前後幾行，含行號]}
 "API.basic.=*(path:str, old:list, new:list)": 在path檔案中 → 依序把 old[i] 替換成 new[i]（old 與 new 組數必須相同；後面的組別以前面替換後的內容為準）; 每組 old 都必須唯一匹配，任一組找不到或出現多處，整個操作都不會寫入，並回傳錯誤（同一檔案有多處獨立修改時優先使用，只需讀取一次）; 需先用 API.basic.! 讀取; 成功時回傳修改區域預覽
-"API.basic.++(dir:str, name:str)": 在dir資料夾下 → 建立檔名為name的檔案
+"API.basic.++(dir:str, name:str, text:str 可省略)": 在dir資料夾下 → 建立檔名為name的檔案（可選 text 直接寫入內容）
 "API.basic.--(path:str)": 刪除path檔案
 "API.basic.==(path:str, new:str)": 將path檔案 → 重新命名為new
 "API.basic.+++(dir:str, name:str)": 在dir資料夾下 → 建立新的名為name的資料夾
 "API.basic.---(path:str)": 刪除path資料夾 → path資料夾裡面的所有子資料夾 → path資料夾裡面的所有檔案
 "API.basic.===(path:str, new:str)": 將path資料夾 → 重新命名為new
-"API.basic.%(path:str, dir:str)": 將path檔案 → 複製到dir下
+"API.basic.%(path:str, dir:str, name:str 可省略)": 將path檔案 → 複製到dir下（可選 name 指定新檔名，省略則保留原名）
 "API.basic.%%(path:str, dir:str)": 將path資料夾 → 所有子層等 → 複製到dir下
 "API.basic.~(path:str, dir:str)": 將path檔案 → 移動到dir下
 "API.basic.~~(path:str, dir:str)": 將path資料夾 → 所有子層等 → 移動到dir下
-"API.basic.?(path:str, text:str)": 在path檔案 → 搜尋符合text的文字 (text 寫法見下方「搜尋文字寫法」); 回傳: [{path:[檔案路徑], re:[搜尋條件], line:[檔案總行數], char:[檔案總字元數], size:[檔案大小], match:["[某行]~[某行]" 匹配位置], text:[那段的文字]},...] 或是 {status:ERROR, message:[錯誤訊息]}
-"API.basic.??(dir:str, text:str)": 在dir資料夾下 → 以及所有子層檔案 → 搜尋符合text的文字; 回傳: [{path:[檔案路徑], re:[搜尋條件], line:[檔案總行數], char:[檔案總字元數], size:[檔案大小], match:["[某行]~[某行]" 匹配位置], text:[那段的文字]},...] 或是 {status:ERROR, message:[錯誤訊息]}
+"API.basic.?(path:str, text:str)": 在path檔案 → 搜尋符合text的文字 (text 寫法見下方「搜尋文字寫法」；沒有精確匹配時會自動以 KMP 回退); 回傳: [{path:[檔案路徑], re:[搜尋條件], line:[檔案總行數], char:[檔案總字元數], size:[檔案大小], match:["[某行]~[某行]" 匹配位置], text:[那段的文字]},...] 或是 {status:ERROR, message:[錯誤訊息]}
+"API.basic.??(dir:str, text:str)": 在dir資料夾下 → 以及所有子層檔案 → 搜尋符合text的文字（沒有精確匹配時會自動以 KMP 回退）; 回傳: [{path:[檔案路徑], re:[搜尋條件], line:[檔案總行數], char:[檔案總字元數], size:[檔案大小], match:["[某行]~[某行]" 匹配位置], text:[那段的文字]},...] 或是 {status:ERROR, message:[錯誤訊息]}
 "API.basic.???(dir:str, text:str)": 在dir資料夾下 → 搜尋符合text的檔案和資料夾名稱; 回傳: [{path:[路徑], re:[搜尋條件], 檔案則附 line/char/size，資料夾則附 file:[第一層檔案數], folder:[第一層資料夾數]},...] 或是 {status:ERROR, message:[錯誤訊息]}
 "API.basic.!(path:str, line1:int, line2:int | -1)": 閱讀path檔案（同時記錄讀取狀態，之後才能修改） → 第line1行 到 第line2行 (line2 寫 -1 表示最後一行); 內容過長會分段，末尾提示下一段的起始行; 回傳: 純文字，格式如下: 第一行為 [路徑] line:[總行數] char:[總字元數] size:[大小] END:"END-亂碼"，之後每行為 "行號 | 內容"，若尚未顯示完會有提示行，最後一行只有同一個 END-亂碼 字串（表示讀取結束）; 或是 {status:ERROR, message:[錯誤訊息]}
-"API.basic.!!(dir:str, low:int, high:int | -1)": 閱讀dir資料夾下 → 第low個 到 第high個 檔案 (high 寫 -1 表示最後一個); 回傳: {#low:[實際起點], #high:[實際終點], items:[{dir:[檔案所在資料夾], name:[檔名], line:[總行數], char:[總字元數], size:[大小]},...]} 或是 {status:ERROR, message:[錯誤訊息]}
-"API.basic.!!!(dir:str, low:int, high:int | -1)": 閱讀dir資料夾下 → 第low個 到 第high個 資料夾 (high 寫 -1 表示最後一個); 回傳: {#low:[實際起點], #high:[實際終點], items:[{dir:[資料夾所在資料夾], name:[資料夾名], file:[第一層檔案數], folder:[第一層資料夾數]},...]} 或是 {status:ERROR, message:[錯誤訊息]}
+"API.basic.!!(dir:str, low:int 可省略預設1, high:int | -1 可省略預設-1)": 閱讀dir資料夾下 → 第low個 到 第high個 檔案 (high 寫 -1 表示最後一個); 回傳: {#low:[實際起點], #high:[實際終點], items:[{dir:[檔案所在資料夾], name:[檔名], line:[總行數], char:[總字元數], size:[大小]},...]} 或是 {status:ERROR, message:[錯誤訊息]}
+"API.basic.!!!(dir:str, low:int 可省略預設1, high:int | -1 可省略預設-1)": 閱讀dir資料夾下 → 第low個 到 第high個 資料夾 (high 寫 -1 表示最後一個); 回傳: {#low:[實際起點], #high:[實際終點], items:[{dir:[資料夾所在資料夾], name:[資料夾名], file:[第一層檔案數], folder:[第一層資料夾數]},...]} 或是 {status:ERROR, message:[錯誤訊息]}
 "API.basic.#+(id:int)": 建立一個編號為id的powershell執行環境
 "API.basic.#=(id:int, cmd:str)": 在編號為id的powershell環境執行cmd命令 (需要先有一個powershell執行環境)
 "API.basic.#-(id:int)": 銷毀編號為id的powershell執行環境
 "API.basic.#?(text:str)": 搜尋編號符合text的PowerShell環境（頻道）(text 寫法見下方「搜尋文字寫法」); 回傳: [{id:[編號], alive:[true/false]},...]
 "API.basic.#!(low:int, high:int | -1)": 列出第low個 到 第high個 PowerShell環境（頻道）的編號 (high 寫 -1 表示全部); 回傳: {#low:[實際起點], #high:[實際終點], items:[{id:[編號], alive:[true/false]},...]} 或是 {status:ERROR, message:[錯誤訊息]}
-"API.basic./+(process:str)": 啟動process進程 (也可以開啟網址，例如 "https://..."，網址必須用雙引號包起來)
+"API.basic./+(process:str)": 啟動process進程 (可帶參數，例如 "notepad 檔案.txt"；工作資料夾內的程式用 #\程式名.exe，例如 "#\tool.exe 參數"；含空格的路徑或參數請用雙引號包起來；也可以開啟網址，例如 "https://..."，網址必須用雙引號包起來)
 "API.basic./-(process:str | int, force:bool)": 用進程名稱或PID結束進程 並依force決定是否強制
 
 - excel 操作 -
-"API.extra.xl.=(path:str, sheet:str, pos:str, val:str, color:str, bold:bool, size:int)": path內 → 在sheet分頁下 → 把pos格(例如: "A1") 的值設為val(公式以=開頭) 背景顏色設為color(格式: #XXXXXX 的 hex) 依bold決定是否粗體 大小設為size
+"API.extra.xl.=(path:str, sheet:str, pos:str, val:str, color:str 可省略, bold:bool 可省略, size:int 可省略)": path內 → 在sheet分頁下 → 把pos格(例如: "A1") 的值設為val(公式以=開頭) 背景顏色設為color(格式: #XXXXXX 的 hex) 依bold決定是否粗體 大小設為size（color、bold、size 可省略，省略時保留原本的設定）
 "API.extra.xl.+(path:str, name:str)": path內 → 建立一個名為name的分頁
 "API.extra.xl.-(path:str, name:str)": path內 → 移除一個名為name的分頁
 "API.extra.xl.==(path:str, name:str, new:str)": path內 → 將name分頁重新命名為new
-"API.extra.xl.!(path:str, name:str, col1:str, row1:int, col2:str, row2:int)": path內 → 在name分頁下 → 取得col1行row1列 到 col2行row2列 矩形內所有格子; 回傳: [{pos:[座標位置 例如:A1或B2], val:[值]},...] 或是 {status:ERROR, message:[錯誤訊息]}
+"API.extra.xl.!(path:str, name:str, col1:str, row1:int, col2:str, row2:int)": path內 → 在name分頁下 → 取得col1行row1列 到 col2行row2列 矩形內所有格子（也可寫成 API.extra.xl.!(path:str, name:str, range:str)，range 寫 "A1:C5" 或單一格 "A1"）; 回傳: [{pos:[座標位置 例如:A1或B2], val:[值]},...] 或是 {status:ERROR, message:[錯誤訊息]}
 "API.extra.xl.?(path:str, name:str, re:str)": path內 → 在name分頁下 → 透過正則表達式搜尋文字; 回傳: [{pos:[座標位置 例如:A1或B2], val:[值]}, re:[原匹配正則],...] 或是 {status:ERROR, message:[錯誤訊息]}
 "API.extra.xl.??(path:str, re:str)": path內 → 在所有分頁下 → 透過正則表達式搜尋文字; 回傳: [{pos:[座標位置 例如:"[分頁] : A1"或"[分頁] : B2"], val:[值]}, re:[原匹配正則],...] 或是 {status:ERROR, message:[錯誤訊息]}
 
@@ -103,7 +103,7 @@ RESPONSE格式:
 "API.extra.other.attr.!!!(dir:str)": 在dir資料夾下 → 讀取所有資料夾的隱藏和唯讀屬性（並附上每個資料夾的資訊）; 回傳: [{path:[資料夾路徑], hiden:[true/false], ro:[true/false], file:[第一層檔案數], folder:[第一層資料夾數]},...] 或是 {status:ERROR, message:[錯誤訊息]}
 
 --- 特殊方法 (一樣是寫在 // API 下) ---
-"DEFINE [變數名] = [變數值]": 可以定義變數 (只能是英文 不能用中文) 值可以放API 或是純文字(多行文字用@"[內容]"@或是用"\n"即可) 就能讓變數接著回傳結果 使用下方RETURN即可回傳
+"DEFINE [變數名] = [變數值]": 可以定義變數 (只能是英文 不能用中文) 值可以放API 或是純文字(多行文字用 @[ID]"…"[ID]@ 區塊（見「多行文字寫法」），一兩行用"\n"即可) 就能讓變數接著回傳結果 使用下方RETURN即可回傳
 "RETURN [變數名]": 可以回傳變數值 (須以"\n等待回傳結果"結尾) 注意: 不能直接寫 "RETURN API.xxx" 會失敗
 "@[API.xxx(...)]": 標記為需要二次確認的API 用戶需要同意才會進行 通常用於危險API（刪除、PowerShell、程序啟動 / 結束、寄信 / 下載等）；遇到危險操作請主動使用此寫法（方括號必須寫在 API 外面；不可寫成 @API.xxx）。若要接住回傳值，寫成 DEFINE [變數名] = @[API.xxx(...)]
 "[API];": 這是必要的 API 後面必須加上";"表示結束
@@ -134,10 +134,34 @@ API.basic.= 只替換唯一匹配。若 old 找不到，或出現多處，都不
 範例（搜尋結果）: [{"path": "#\\貪吃蛇.py", "re": "貪吃蛇", "line": 27, "char": 473, "size": "1.7kb", "match": "3~3", "text": "貪吃蛇"}]
 範例（資料夾）: [{"path": "#\\src", "file": 12, "folder": 31}]（表示 src 第一層有 12 個檔案、31 個資料夾）
 
+--- 多行文字寫法 ---
+文字參數（text、old、new 等）依行數選擇寫法:
+- 一兩行: 直接用一般雙引號 "…"，換行寫 \n，引號寫 \"。例如 text="第一行\n第二行" 或 text="x = \"hi\""。一兩行不需要使用區塊。
+- 多行（三行以上，或內容含有很多引號與反斜線）: 使用區塊寫法，區塊內原樣保留，不需要任何跳脫:
+@[ID]"
+第一行 含有 "引號" 與 \反斜線 都原樣保留
+第二行
+第三行
+"[ID]@
+
+ID 由你自己決定，用短的英文或數字（例如 t1、code），只要內容中不會出現同樣的 "[ID]@ 即可。開頭是 @[ID]"，結尾是 "[ID]@，兩個 ID 必須完全相同。
+區塊的開頭與結尾標記各自獨佔一行時，開頭標記之後與結尾標記之前的換行不計入內容（上例內容是「第一行…第三行」，中間含換行）。要保留結尾的換行，請在內容後多空一行。
+
+正反對比（多行文字）:
+不推薦（多行卻硬用跳脫，容易漏掉 \n 或引號）: API.basic.+(path="#\\a.txt", text="第一行\nx = \"hi\"\n第三行\n")
+推薦: API.basic.+(path="#\\a.txt", text=@[t1]"
+第一行
+x = "hi"
+第三行
+"[t1]@)
+
+舊的 @"…"@ 寫法不要再使用。
+
 --- 搜尋文字寫法 ---
 標示為「搜尋文字」的參數（例如 text、old）有兩種寫法:
 - 一般文字: "待辦事項" → 原文比對，. * + ( ) 等字元都當成一般文字
 - 正則表達式: re"\d+" → 用正則表達式搜尋; re" 與 " 之間的內容原樣使用，反斜線不需要再跳脫（寫 \d，不要寫 \\d）
+- 一般文字的回退: 若精確比對找不到，會自動改用 KMP 演算法搜尋（忽略大小寫與空白差異）。此時第一筆回傳的 status 為 NOTE，message 會說明「精確文字搜尋沒有結果，已改用 KMP」；之後的結果標示 mode:KMP，代表是近似匹配，使用前請確認內容。正則（re"..."）不做回退。
 
 回傳說明:
 如果需要回傳值你會收到這樣的 user prompt:

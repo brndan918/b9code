@@ -8,7 +8,7 @@ main.py 會透過 import api 自動載入 API_REGISTRY，不需要改其他地�
 參數型別：
   path     路徑：原樣讀取（反斜線不跳脫）；# 代表工作根目錄；可用絕對路徑，但必須在工作根目錄之內
   raw      原樣字串：檔名、程序名稱等
-  text     文字：雙引號字串支援 \n \t \" \\ 跳脫；多行可用 @"....\"@
+  text     文字：雙引號字串支援 \\n \\t \\" \\\\ 跳脫；多行或含引號時用 @[ID]"…"[ID]@ 區塊（ID 自訂，內容原樣保留）
   pat      搜尋條件："文字" 為原文比對；re"正則" 為正則表達式（反斜線原樣保留）
   int      整數          int*   整數或 "*"          bool   true / false
   any      任意值        list:<型別>  陣列
@@ -27,8 +27,10 @@ import os
 import queue
 import re
 import secrets
+import shlex
 import shutil
 import smtplib
+import subprocess
 import tempfile
 import threading
 import time
@@ -73,6 +75,34 @@ FENCE_LINE_RE = re.compile(r"^\s*```[^`]*\s*$")
 BLOCK_TAG_RE = re.compile(r"^\s*//\s*(API|RESPONSE)\s*$", re.I)
 END_LINE_RE = re.compile(r"^\s*(任務已完成|等待回傳結果|等待用戶請求)[\s*`_>\"'「」。．.!！]*\s*$")
 _ESC = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+# 區塊寫法：@[ID]"內容"[ID]@，ID 由 AI 自行決定；區塊內容原樣保留，不需要任何跳脫
+BLOCK_OPEN_RE = re.compile(r'@\[([A-Za-z0-9_-]{1,32})\]"')
+
+
+def _match_block(s: str, i: int = 0):
+    """若 s 在位置 i 開始一個 @[ID]" 區塊，回傳 (區塊結束位置, 內容, 是否已閉合)；否則回傳 None。
+    結束標記必須與開頭的 ID 相同，因此內容中可以安全地出現引號、@" 與換行。"""
+    m = BLOCK_OPEN_RE.match(s, i)
+    if not m:
+        return None
+    close = '"[' + m.group(1) + ']@'
+    j = s.find(close, m.end())
+    if j == -1:
+        return len(s), s[m.end():], False
+    return j + len(close), s[m.end():j], True
+
+
+def _block_text(body: str) -> str:
+    """區塊內容的格式處理：開頭標記之後的第一個換行、結束標記之前的最後一個換行，不計入內容。"""
+    if body.startswith("\r\n"):
+        body = body[2:]
+    elif body.startswith("\n"):
+        body = body[1:]
+    if body.endswith("\r\n"):
+        body = body[:-2]
+    elif body.endswith("\n"):
+        body = body[:-1]
+    return body
 
 
 class ApiError(Exception):
@@ -304,7 +334,7 @@ def _syntax_check(cmd: str) -> None:
             "$OutputEncoding = [System.Text.Encoding]::UTF8; "
             "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            f"& {ps_quote(PS_TEST_SCRIPT)} {ps_quote(check_file.name)}"
+            f"& {ps_quote(PS_TEST_SCRIPT)} {ps_quote(check_file)}"
         )
         _, out, err, timed_out = capture_process(
             local[PS_EXE][("-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -406,6 +436,16 @@ def _child(d: Path, name: str) -> Path:
 def _new(p: Path) -> None:
     if p.exists():
         raise ApiError(f"已存在同名的檔案或資料夾: {p.name}")
+
+
+def _carry_read(ctx: Ctx, old: Path, new: Path, *, is_dir: bool, keep: bool) -> None:
+    """改名、移動、複製後，把讀取紀錄搬到（或複製到）新路徑，讓 AI 不必重新讀取就能修改。
+    搬移與改名會保留 mtime 與大小，複製（copy2）也會保留，因此紀錄仍然有效。"""
+    o, n = str(old), str(new)
+    for k in list(ctx.read_log):
+        if k == o or (is_dir and k.startswith(o + os.sep)):
+            rec = ctx.read_log[k] if keep else ctx.read_log.pop(k)
+            ctx.read_log[n + k[len(o):]] = rec
 
 
 def _no_nest(src: Path, dest_dir: Path) -> None:
@@ -561,9 +601,11 @@ def _compile(pattern: str) -> re.Pattern:
 
 @dataclass(frozen=True)
 class Pat:
-    """搜尋條件：src 為給用戶/AI 看的原文（一般文字或 re"..."），rx 為實際比對用的正則。"""
+    """搜尋條件：src 為給用戶/AI 看的原文（一般文字或 re"..."），rx 為實際比對用的正則。
+    regex 為 True 表示使用者以 re"..." 指定正則；一般文字搜尋沒有結果時才會改用 KMP 回退。"""
     src: str
     rx: re.Pattern
+    regex: bool = False
 
 
 def _literal_pat(text: str) -> Pat:
@@ -575,12 +617,18 @@ def _literal_pat(text: str) -> Pat:
 def _regex_pat(body: str) -> Pat:
     if body == "":
         raise ApiError("搜尋的正則不可為空")
-    return Pat(src=f're"{body}"', rx=_compile(body))
+    return Pat(src=f're"{body}"', rx=_compile(body), regex=True)
 
 
 def read_pat(raw: str, ctx: Ctx) -> Pat:
     """pat 寫法：\"文字\" 或 一般文字 → 原文比對；re\"正則\" → 正則表達式（反斜線原樣保留）。"""
     s = str(raw).strip()
+    mb = _match_block(s)
+    if mb:
+        end, body, closed = mb
+        if not closed or end != len(s):
+            raise ApiError('區塊未正確結束：請用與開頭相同的 ID 結束，例如 @[t1]"…"[t1]@')
+        return _literal_pat(_block_text(body))
     if len(s) >= 6 and s.startswith('re@"') and s.endswith('"@'):
         return _regex_pat(s[4:-2])
     if len(s) >= 4 and s.startswith('re"') and s.endswith('"'):
@@ -794,6 +842,11 @@ def split_args(s: str) -> list[str]:
     buf: list[str] = []
     depth, i, n = 0, 0, len(s)
     while i < n:
+        mb = _match_block(s, i)
+        if mb:
+            buf.append(s[i:mb[0]])
+            i = mb[0]
+            continue
         if s.startswith('@"', i):
             end = s.find('"@', i + 2)
             end = n if end == -1 else end + 2
@@ -860,6 +913,12 @@ def read_value(raw: str, ctx: Ctx, ptype: str = "any") -> Any:
     if ptype == "pat":
         return read_pat(raw, ctx)
     s = raw.strip()
+    mb = _match_block(s)
+    if mb:
+        end, body, closed = mb
+        if not closed or end != len(s):
+            raise ApiError('區塊未正確結束：請用與開頭相同的 ID 結束，例如 @[t1]"…"[t1]@')
+        return _block_text(body)
     if len(s) >= 4 and s.startswith('@"') and s.endswith('"@'):
         body = s[2:-2]                       # 多行原樣保留
         if body.startswith("\r\n"):
@@ -1011,6 +1070,11 @@ def split_statements(body: str) -> list[str]:
 
     depth, i, n = 0, 0, len(body)
     while i < n:
+        mb = _match_block(body, i)
+        if mb:
+            buf.append(body[i:mb[0]])
+            i = mb[0]
+            continue
         if body.startswith('@"', i):
             end = body.find('"@', i + 2)
             end = n if end == -1 else end + 2
@@ -1061,6 +1125,23 @@ def _mark(step: dict, status: str, detail: str = "") -> None:
     step["detail"] = detail
 
 
+def explain_exception(e: Exception) -> str:
+    """把常見的未預期例外轉成 AI 看得懂、能自行修正的說明；其他情況保留原始錯誤。"""
+    if isinstance(e, PermissionError):
+        return ("權限不足或檔案被占用（可能是唯讀、正被其他程式開啟，或是資料夾不可寫）。"
+                "請先用 API.extra.other.attr.! 查看屬性，必要時用 API.extra.other.attr.= 取消唯讀後再試；"
+                "若檔案正被開啟，請用戶關閉該程式。")
+    if isinstance(e, FileNotFoundError):
+        return ("找不到檔案或資料夾。請先用 API.basic.!! 或 API.basic.!!! 確認實際路徑與名稱，再重新執行。")
+    if isinstance(e, FileExistsError):
+        return "目標已存在。請先用 API.basic.!! 或 API.basic.!!! 確認現有內容，或改用其他名稱。"
+    if isinstance(e, IsADirectoryError):
+        return "目標是資料夾，不是檔案。請改用資料夾相關的 API（例如 API.basic.+++、API.basic.---）。"
+    if isinstance(e, NotADirectoryError):
+        return "路徑中有一段不是資料夾。請先用 API.basic.!!! 確認上層路徑。"
+    return f"內部錯誤: {e!r}"
+
+
 async def run_spec(ctx: Ctx, spec: ApiSpec, args: dict[str, Any]) -> Any:
     try:
         res = await asyncio.to_thread(spec.fn, ctx, **args)
@@ -1068,7 +1149,7 @@ async def run_spec(ctx: Ctx, spec: ApiSpec, args: dict[str, Any]) -> Any:
         return {"status": "ERROR", "message": e.message}
     except Exception as e:  # noqa: BLE001 — 任何未預期錯誤都回報給 AI，不讓程式崩潰
         log.exception("API.%s 內部錯誤", spec.name)
-        return {"status": "ERROR", "message": f"內部錯誤: {e!r}"}
+        return {"status": "ERROR", "message": explain_exception(e)}
     return {"status": "OK", "message": "OK"} if res is None else res
 
 
@@ -1168,7 +1249,7 @@ async def _run_statement(ctx: Ctx, stmt: str, emit: Emit, approve: Approve, res:
 
     log.warning("無法解析的語句: %s", stmt[:300])
     step = emit("error", "無法解析的語句", "error",
-                "語句格式不正確：字串未正確閉合，或字串內含換行（多行文字請用 @\"...\"@ 或 \\n）")
+                "語句格式不正確：字串未正確閉合，或字串內含換行（多行文字請用 @[ID]\"…\"[ID]@ 區塊，或 \\n）")
     step["raw"] = stmt                       # 原始語句：展開後才看得到
     res.errors.append(f"無法解析的語句：{stmt[:120]}")
     return False
@@ -1194,10 +1275,14 @@ async def run_block(ctx: Ctx, body: str, emit: Emit, approve: Approve) -> BlockR
 # ── basic：文字編輯 ──────────────────────────────────────────────────
 @api("basic.+", {"path": "path", "text": "text"})
 def basic_append(ctx, path, text):
-    """在檔案最後面插入 text（不會自動換行；要換行請在 text 開頭加 \\n）。"""
+    """在檔案最後面插入 text。若檔案末尾沒有換行，會自動補上換行（避免接在最後一行後面）；
+    要空一行請在 text 開頭加 \\n。"""
     p = _target(ctx, path, "file")
     doc = _load(p)
-    doc.text += _norm(text)
+    new = _norm(text)
+    if doc.text and not doc.text.endswith("\n") and not new.startswith("\n"):
+        doc.text += "\n"
+    doc.text += new
     _commit(ctx, p, doc)
 
 
@@ -1332,12 +1417,15 @@ def _unique_token(s: str) -> str:
 
 
 # ── basic：檔案 / 資料夾 ─────────────────────────────────────────────
-@api("basic.++", {"dir": "path", "name": "raw"})
-def basic_new_file(ctx, dir, name):
+@api("basic.++", {"dir": "path", "name": "raw", "text": "text"}, optional=("text",))
+def basic_new_file(ctx, dir, name, text=None):
+    """建立檔案；可選 text 直接寫入內容（省去再呼叫一次 API.basic.+）。"""
     d = _target(ctx, dir, "dir")
     t = _child(d, name)
     _new(t)
     t.touch()
+    if text:
+        t.write_bytes(_norm(text).encode("utf-8"))
     _mark_read(ctx, t)
 
 
@@ -1353,6 +1441,7 @@ def basic_rename_file(ctx, path, new):
     t = _child(p.parent, new)
     _new(t)
     p.rename(t)
+    _carry_read(ctx, p, t, is_dir=False, keep=False)
 
 
 @api("basic.+++", {"dir": "path", "name": "raw"})
@@ -1377,15 +1466,18 @@ def basic_rename_dir(ctx, path, new):
     t = _child(p.parent, new)
     _new(t)
     p.rename(t)
+    _carry_read(ctx, p, t, is_dir=True, keep=False)
 
 
-@api("basic.%", {"path": "path", "dir": "path"})
-def basic_copy_file(ctx, path, dir):
+@api("basic.%", {"path": "path", "dir": "path", "name": "raw"}, optional=("name",))
+def basic_copy_file(ctx, path, dir, name=None):
+    """複製檔案到 dir；可選 name 指定新檔名，省略則保留原名。"""
     p = _target(ctx, path, "file")
     d = _target(ctx, dir, "dir")
-    t = d / p.name
+    t = _child(d, name) if name is not None else d / p.name
     _new(t)
     shutil.copy2(p, t)
+    _carry_read(ctx, p, t, is_dir=False, keep=True)
 
 
 @api("basic.%%", {"path": "path", "dir": "path"})
@@ -1397,6 +1489,7 @@ def basic_copy_dir(ctx, path, dir):
     t = d / p.name
     _new(t)
     shutil.copytree(p, t)
+    _carry_read(ctx, p, t, is_dir=True, keep=True)
 
 
 @api("basic.~", {"path": "path", "dir": "path"})
@@ -1406,6 +1499,7 @@ def basic_move_file(ctx, path, dir):
     t = d / p.name
     _new(t)
     shutil.move(str(p), str(t))
+    _carry_read(ctx, p, t, is_dir=False, keep=False)
 
 
 @api("basic.~~", {"path": "path", "dir": "path"})
@@ -1417,39 +1511,138 @@ def basic_move_dir(ctx, path, dir):
     t = d / p.name
     _new(t)
     shutil.move(str(p), str(t))
+    _carry_read(ctx, p, t, is_dir=True, keep=False)
 
 
 # ── basic：搜尋 ──────────────────────────────────────────────────────
+KMP_NOTE_FOUND = ("精確文字搜尋沒有結果，已改用 KMP 演算法搜尋（忽略大小寫與空白差異）。"
+                  "以下結果的 mode 為 KMP，代表是近似匹配，請確認後再使用。")
+KMP_NOTE_NONE = "精確文字搜尋沒有結果；已改用 KMP 演算法搜尋（忽略大小寫與空白差異），仍然沒有結果。"
+
+
+def _kmp_table(pat: str) -> list[int]:
+    fail = [0] * len(pat)
+    k = 0
+    for i in range(1, len(pat)):
+        while k and pat[i] != pat[k]:
+            k = fail[k - 1]
+        if pat[i] == pat[k]:
+            k += 1
+        fail[i] = k
+    return fail
+
+
+def _kmp_find_all(text: str, pat: str) -> list[int]:
+    """KMP 演算法：回傳 pat 在 text 中所有（可重疊）匹配的起始位置。"""
+    if not pat:
+        return []
+    fail = _kmp_table(pat)
+    out: list[int] = []
+    k = 0
+    for i, ch in enumerate(text):
+        while k and ch != pat[k]:
+            k = fail[k - 1]
+        if ch == pat[k]:
+            k += 1
+        if k == len(pat):
+            out.append(i - len(pat) + 1)
+            k = fail[k - 1]
+    return out
+
+
+def _tolerant_form(s: str) -> tuple[str, list[int]]:
+    """忽略大小寫，連續空白視為單一空白。回傳正規化字串，以及每個字元在原文中的位置。"""
+    out: list[str] = []
+    pos: list[int] = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch.isspace():
+            j = i
+            while j < n and s[j].isspace():
+                j += 1
+            out.append(" ")
+            pos.append(i)
+            i = j
+            continue
+        low = ch.lower()
+        out.extend(low)
+        pos.extend([i] * len(low))
+        i += 1
+    return "".join(out), pos
+
+
+def _tolerant_hits(text: str, pattern: str, src: str) -> list[dict]:
+    """以 KMP 在正規化後的文字中搜尋，並把匹配位置對應回原文（行號與原文字串）。"""
+    norm_text, pos = _tolerant_form(text)
+    norm_pat = _tolerant_form(pattern)[0].strip()
+    if not norm_pat:
+        return []
+    out: list[dict] = []
+    for st in _kmp_find_all(norm_text, norm_pat):
+        end_norm = st + len(norm_pat) - 1
+        start = pos[st]
+        end = pos[end_norm]
+        if text[end].isspace():
+            while end < len(text) and text[end].isspace():
+                end += 1
+        else:
+            end += 1
+        l1 = text.count("\n", 0, start) + 1
+        l2 = text.count("\n", 0, max(end - 1, start)) + 1
+        out.append({"match": f"{l1}~{l2}", "text": text[start:end], "re": src, "mode": "KMP"})
+    return out
+
+
 @api("basic.?", {"path": "path", "text": "pat"})
 def basic_search_file(ctx, path, text):
+    """精確搜尋；一般文字沒有結果時改用 KMP 回退，結果第一筆會說明情況。"""
     p = _target(ctx, path, "file")
     body = _read_text(p)
     hits = _find(body, text.rx, text.src)
-    if not hits:
+    if hits:
+        meta = file_meta(p, body)
+        return [{"path": rel_path(ctx, p), "re": h["re"], **meta, "match": h["match"], "text": h["text"]}
+                for h in hits]
+    if text.regex:
         return []
+    fuzzy = _tolerant_hits(body, text.src, text.src)
     meta = file_meta(p, body)
-    return [{"path": rel_path(ctx, p), "re": h["re"], **meta, "match": h["match"], "text": h["text"]}
-            for h in hits]
+    out: list[dict] = [{"status": "NOTE", "message": KMP_NOTE_FOUND if fuzzy else KMP_NOTE_NONE}]
+    out += [{"path": rel_path(ctx, p), "re": f["re"], **meta, "match": f["match"], "text": f["text"],
+             "mode": "KMP"} for f in fuzzy]
+    return out
 
 
 @api("basic.??", {"dir": "path", "text": "pat"})
 def basic_search_text(ctx, dir, text):
+    """精確搜尋所有檔案；全部沒有結果時改用 KMP 回退，結果第一筆會說明情況。"""
     d = _target(ctx, dir, "dir")
-    out: list[dict] = []
+    docs: list[tuple[Path, str]] = []
     for f in sorted(d.rglob("*")):
         if not f.is_file():
             continue
         try:
-            body = _read_text(f)
+            docs.append((f, _read_text(f)))
         except ApiError:
             continue                            # 二進位檔略過
+    out: list[dict] = []
+    for f, body in docs:
         hits = _find(body, text.rx, text.src)
         if hits:
             meta = file_meta(f, body)
-            for h in hits:
-                out.append({"path": rel_path(ctx, f), "re": h["re"], **meta,
-                            "match": h["match"], "text": h["text"]})
-    return out
+            out += [{"path": rel_path(ctx, f), "re": h["re"], **meta, "match": h["match"], "text": h["text"]}
+                    for h in hits]
+    if out or text.regex:
+        return out
+    fuzzy: list[dict] = []
+    for f, body in docs:
+        hits = _tolerant_hits(body, text.src, text.src)
+        if hits:
+            meta = file_meta(f, body)
+            fuzzy += [{"path": rel_path(ctx, f), "re": h["re"], **meta, "match": h["match"], "text": h["text"],
+                       "mode": "KMP"} for h in hits]
+    return [{"status": "NOTE", "message": KMP_NOTE_FOUND if fuzzy else KMP_NOTE_NONE}] + fuzzy
 
 
 @api("basic.???", {"dir": "path", "text": "pat"})
@@ -1497,16 +1690,16 @@ def basic_read_lines(ctx, path, line1, line2):
     return RawText("\n".join(parts))
 
 
-@api("basic.!!", {"dir": "path", "low": "int", "high": "int"})
-def basic_list_files(ctx, dir, low, high):
+@api("basic.!!", {"dir": "path", "low": "int", "high": "int"}, optional=("low", "high"))
+def basic_list_files(ctx, dir, low=1, high=-1):
     d = _target(ctx, dir, "dir")
     lo, hi, items = _page(_children(d, True), low, high)
     return {"#low": lo, "#high": hi,
             "items": [{"dir": rel_path(ctx, d), "name": f.name, **file_meta(f)} for f in items]}
 
 
-@api("basic.!!!", {"dir": "path", "low": "int", "high": "int"})
-def basic_list_dirs(ctx, dir, low, high):
+@api("basic.!!!", {"dir": "path", "low": "int", "high": "int"}, optional=("low", "high"))
+def basic_list_dirs(ctx, dir, low=1, high=-1):
     d = _target(ctx, dir, "dir")
     lo, hi, items = _page(_children(d, False), low, high)
     return {"#low": lo, "#high": hi,
@@ -1561,6 +1754,66 @@ def basic_list_channels(ctx, low, high):
 URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
 
 
+def _is_pathlike(s: str) -> bool:
+    """含有路徑符號（\\ 或 /）、以 # 開頭，或為磁碟路徑（C:...）的字串。"""
+    return "\\" in s or "/" in s or s.startswith("#") or bool(re.match(r"^[A-Za-z]:", s))
+
+
+def _split_program(ctx: Ctx, text: str) -> tuple[str, list[str]]:
+    """把 API.basic./+ 的 process 拆成 (程式, 參數列表)。
+
+    規則：
+      - 開頭是引號：引號內為程式（可含空格），引號後面為參數。
+      - 整段是存在的路徑（例如 C:\\Program Files\\x.exe 或 #\\app.exe）：整段當成程式，無參數。
+      - 其他：第一個空白前為程式，後面為參數（參數支援引號包住含空格的值）。
+    """
+    s = text.strip()
+    if not s:
+        raise ApiError("程式名稱不可為空")
+    if s[0] in "\"'":
+        end = s.find(s[0], 1)
+        if end == -1:
+            raise ApiError("程式名稱的引號未閉合")
+        prog, rest = s[1:end], s[end + 1:].strip()
+    elif _is_pathlike(s) and _exists_in_root(ctx, s):
+        prog, rest = s, ""
+    else:
+        parts = s.split(None, 1)
+        prog, rest = parts[0], (parts[1] if len(parts) > 1 else "")
+    args = []
+    for tok in shlex.split(rest, posix=False) if rest else []:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "\"'":
+            tok = tok[1:-1]
+        args.append(tok)
+    return prog, args
+
+
+def _exists_in_root(ctx: Ctx, s: str) -> bool:
+    try:
+        return resolve_path(ctx, s).is_file()
+    except ApiError:
+        return False
+
+
+def _resolve_program(ctx: Ctx, prog: str) -> str:
+    """找出要執行的程式：路徑 → 工作根目錄內的檔案；裸名稱 → PATH，再找工作資料夾。"""
+    if _is_pathlike(prog):
+        p = resolve_path(ctx, prog)                 # 路徑必須位於工作根目錄內（與其他路徑參數一致）
+        if not p.is_file():
+            raise ApiError(f"找不到程式: {prog}")
+        return str(p)
+    found = shutil.which(prog)                      # 會處理 PATHEXT，例如 notepad → notepad.exe
+    if found:
+        return found
+    local_file = ctx.root / prog
+    if local_file.is_file():
+        return str(local_file)
+    raise ApiError(
+        f"找不到程式「{prog}」：請使用 PATH 中的程式名稱（如 notepad），"
+        f"或工作資料夾內的路徑（如 #\\{prog}）"
+    )
+
+
 @api("basic./+", {"process": "raw"})
 def basic_start_process(ctx, process):
     target = process.strip()
@@ -1573,7 +1826,12 @@ def basic_start_process(ctx, process):
         elif not webbrowser.open(target):
             raise ApiError("無法開啟瀏覽器")
         return {"status": "OK", "message": f"已在瀏覽器開啟 {target}"}
-    p = local[process].popen(cwd=str(ctx.root), stdin=None, stdout=None, stderr=None)
+    prog, args = _split_program(ctx, process)
+    exe = _resolve_program(ctx, prog)
+    try:
+        p = subprocess.Popen([exe, *args], cwd=str(ctx.root), stdin=None, stdout=None, stderr=None)
+    except OSError as e:
+        raise ApiError(f"無法啟動 {prog}: {e}") from e
     return {"status": "OK", "message": f"已啟動，PID {p.pid}"}
 
 
@@ -1651,8 +1909,9 @@ def _xl_matches(ws, rx: re.Pattern, pattern: str, label: str | None = None) -> l
 @api("extra.xl.=", {
     "path": "path", "sheet": "raw", "pos": "raw", "val": "text",
     "color": "raw", "bold": "bool", "size": "int",
-})
-def xl_set_cell(ctx, path, sheet, pos, val, color, bold, size):
+}, optional=("color", "bold", "size"))
+def xl_set_cell(ctx, path, sheet, pos, val, color=None, bold=None, size=None):
+    """寫入儲存格；color、bold、size 可省略，省略時保留原本的設定。"""
     from copy import copy
 
     from openpyxl.styles import PatternFill
@@ -1664,16 +1923,20 @@ def xl_set_cell(ctx, path, sheet, pos, val, color, bold, size):
             cell = ws[pos]
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise ApiError(f"無效的格子位置: {pos}") from e
-        if not re.fullmatch(r"#?[0-9A-Fa-f]{6}", color):
+        if color is not None and not re.fullmatch(r"#?[0-9A-Fa-f]{6}", color):
             raise ApiError("顏色格式需為 #XXXXXX")
-        if size < 1 or size > 409:
+        if size is not None and (size < 1 or size > 409):
             raise ApiError("字型大小必須介於 1 到 409")
         cell.value = val
-        cell.fill = PatternFill(fill_type="solid", fgColor="FF" + color.lstrip("#").upper())
-        font = copy(cell.font)
-        font.bold = bold
-        font.size = size
-        cell.font = font
+        if color is not None:
+            cell.fill = PatternFill(fill_type="solid", fgColor="FF" + color.lstrip("#").upper())
+        if bold is not None or size is not None:
+            font = copy(cell.font)
+            if bold is not None:
+                font.bold = bold
+            if size is not None:
+                font.size = size
+            cell.font = font
         try:
             wb.save(p)
         except (OSError, ValueError) as e:
@@ -1760,6 +2023,18 @@ def xl_read_range(ctx, path, name, col1, row1, col2, row2):
         wb.close()
 
 
+@api("extra.xl.!", {"path": "path", "name": "raw", "range": "raw"})
+def xl_read_range_addr(ctx, path, name, range):
+    """以範圍字串讀取，例如 "A1:C5" 或單一格 "A1"（等同於 col1/row1/col2/row2 寫法）。"""
+    m = re.fullmatch(r"\s*([A-Za-z]{1,3})(\d+)\s*(?::\s*([A-Za-z]{1,3})(\d+)\s*)?", range or "")
+    if not m:
+        raise ApiError("範圍格式不正確，請寫成 A1:C5 或單一格 A1")
+    c1, r1 = m.group(1), int(m.group(2))
+    c2 = m.group(3) or c1
+    r2 = int(m.group(4)) if m.group(4) else r1
+    return xl_read_range(ctx, path, name, c1, r1, c2, r2)
+
+
 @api("extra.xl.?", {"path": "path", "name": "raw", "re": "raw"})
 def xl_find(ctx, path, name, re):
     rx = _compile(re)
@@ -1808,6 +2083,12 @@ def zip_extract(ctx, path, password):
     try:
         with pyzipper.AESZipFile(src) as zf:
             zf.setpassword(password.encode("utf-8"))
+            # 先用第一個檔案驗證密碼（錯誤密碼會在這裡拋出 RuntimeError），再做覆蓋檢查
+            for info in zf.infolist():
+                if not info.is_dir():
+                    with zf.open(info) as probe:
+                        probe.read(1)
+                    break
             for name in zf.namelist():
                 target = (src.parent / name).resolve()
                 if not target.is_relative_to(ctx.root):
